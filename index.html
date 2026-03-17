@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Webcam Border Overlay</title>
+  <style>
+    /* ─── CONFIGURATION ───────────────────────────────────────────────────────
+       Edit these CSS variables to customise the overlay without touching JS.
+       ──────────────────────────────────────────────────────────────────────── */
+    :root {
+      --border-color:        #a855f7;   /* base border colour (purple) */
+      --glow-color:          #d946ef;   /* glow colour when talking     */
+      --border-width:        4px;       /* border line thickness        */
+      --border-radius:       18px;      /* corner rounding              */
+      --border-padding:      6px;       /* gap between border & content */
+      --transition-on:       0.05s;     /* how fast the glow appears    */
+      --transition-off:      0.35s;     /* how fast the glow fades      */
+      --glow-blur-idle:      6px;       /* glow size when silent        */
+      --glow-blur-active:    28px;      /* glow size when talking       */
+      --glow-spread-idle:    0px;
+      --glow-spread-active:  6px;
+      --corner-size:         24px;      /* decorative corner accent size */
+      --corner-thickness:    3px;       /* decorative corner line thickness */
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    html, body {
+      width:  100%;
+      height: 100%;
+      background: transparent;          /* transparent = webcam shows through */
+      overflow: hidden;
+    }
+
+    /* ─── BORDER FRAME ──────────────────────────────────────────────────────── */
+    .frame {
+      position: absolute;
+      inset: var(--border-padding);
+      border: var(--border-width) solid var(--border-color);
+      border-radius: var(--border-radius);
+      pointer-events: none;
+
+      box-shadow:
+        0 0 var(--glow-blur-idle) var(--glow-spread-idle) var(--border-color),
+        inset 0 0 var(--glow-blur-idle) var(--glow-spread-idle) var(--border-color);
+
+      transition:
+        box-shadow var(--transition-off) ease-out,
+        border-color var(--transition-off) ease-out;
+    }
+
+    .frame.talking {
+      border-color: var(--glow-color);
+      box-shadow:
+        0 0 var(--glow-blur-active) var(--glow-spread-active) var(--glow-color),
+        inset 0 0 var(--glow-blur-active) var(--glow-spread-active) var(--glow-color);
+
+      transition:
+        box-shadow var(--transition-on) ease-in,
+        border-color var(--transition-on) ease-in;
+    }
+
+    /* ─── DECORATIVE CORNERS ────────────────────────────────────────────────── */
+    .corner {
+      position: absolute;
+      width:  var(--corner-size);
+      height: var(--corner-size);
+      border-color: var(--border-color);
+      border-style: solid;
+      transition: border-color var(--transition-off) ease-out;
+    }
+    .frame.talking .corner {
+      border-color: var(--glow-color);
+      transition: border-color var(--transition-on) ease-in;
+    }
+
+    .corner.tl { top:    -2px; left:   -2px; border-width: var(--corner-thickness) 0 0 var(--corner-thickness); border-radius: var(--border-radius) 0 0 0; }
+    .corner.tr { top:    -2px; right:  -2px; border-width: var(--corner-thickness) var(--corner-thickness) 0 0; border-radius: 0 var(--border-radius) 0 0; }
+    .corner.bl { bottom: -2px; left:   -2px; border-width: 0 0 var(--corner-thickness) var(--corner-thickness); border-radius: 0 0 0 var(--border-radius); }
+    .corner.br { bottom: -2px; right:  -2px; border-width: 0 var(--corner-thickness) var(--corner-thickness) 0; border-radius: 0 0 var(--border-radius) 0; }
+
+    /* ─── MIC PERMISSION PROMPT ─────────────────────────────────────────────── */
+    .prompt {
+      position: absolute;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(0,0,0,0.65);
+      color: #fff;
+      font: 13px/1.4 sans-serif;
+      padding: 8px 16px;
+      border-radius: 8px;
+      text-align: center;
+      pointer-events: auto;
+      cursor: pointer;
+      transition: opacity 0.5s;
+    }
+    .prompt.hidden { opacity: 0; pointer-events: none; }
+
+    /* ─── DEBUG METER (hidden by default — set showMeter = true in JS) ──────── */
+    .meter {
+      position: absolute;
+      bottom: 8px;
+      right: 8px;
+      width: 80px;
+      height: 8px;
+      background: rgba(255,255,255,0.15);
+      border-radius: 4px;
+      overflow: hidden;
+      display: none;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--glow-color);
+      border-radius: 4px;
+      transition: width 0.05s linear;
+    }
+    .meter.visible { display: block; }
+  </style>
+</head>
+<body>
+
+  <div class="frame" id="frame">
+    <div class="corner tl"></div>
+    <div class="corner tr"></div>
+    <div class="corner bl"></div>
+    <div class="corner br"></div>
+  </div>
+
+  <div class="prompt" id="prompt">Click to enable mic detection</div>
+
+  <div class="meter" id="meter">
+    <div class="meter-fill" id="meterFill"></div>
+  </div>
+
+  <script>
+    // ─── JS CONFIGURATION ───────────────────────────────────────────────────
+    const CONFIG = {
+      threshold:    0.012,   // 0.0–1.0 — lower = more sensitive
+      holdMs:       180,     // ms to keep "talking" state after signal drops
+      smoothing:    0.82,    // analyser smoothing (0=snappy, 1=sluggish)
+      showMeter:    false,   // true = show a small level meter (for calibration)
+    };
+    // ────────────────────────────────────────────────────────────────────────
+
+    const frame     = document.getElementById('frame');
+    const prompt    = document.getElementById('prompt');
+    const meter     = document.getElementById('meter');
+    const meterFill = document.getElementById('meterFill');
+
+    if (CONFIG.showMeter) meter.classList.add('visible');
+
+    let audioCtx, analyser, source, dataArray;
+    let isTalking   = false;
+    let holdTimeout = null;
+    let rafId       = null;
+
+    function setTalking(state) {
+      if (state === isTalking) return;
+      isTalking = state;
+      frame.classList.toggle('talking', state);
+    }
+
+    function tick() {
+      rafId = requestAnimationFrame(tick);
+      analyser.getByteFrequencyData(dataArray);
+
+      // RMS over frequency bins
+      let sum = 0;
+      for (let i = 0; i < dataArray.length; i++) sum += (dataArray[i] / 255) ** 2;
+      const rms = Math.sqrt(sum / dataArray.length);
+
+      if (CONFIG.showMeter) {
+        meterFill.style.width = Math.min(rms / CONFIG.threshold, 1) * 100 + '%';
+      }
+
+      if (rms > CONFIG.threshold) {
+        clearTimeout(holdTimeout);
+        holdTimeout = null;
+        setTalking(true);
+      } else if (isTalking && !holdTimeout) {
+        holdTimeout = setTimeout(() => {
+          setTalking(false);
+          holdTimeout = null;
+        }, CONFIG.holdMs);
+      }
+    }
+
+    async function startAudio() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        audioCtx  = new AudioContext();
+        analyser  = audioCtx.createAnalyser();
+        analyser.fftSize           = 256;
+        analyser.smoothingTimeConstant = CONFIG.smoothing;
+        dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+        source = audioCtx.createMediaStreamSource(stream);
+        source.connect(analyser);
+
+        prompt.classList.add('hidden');
+        tick();
+      } catch (err) {
+        prompt.textContent = 'Mic access denied — check browser/OBS permissions';
+        console.error(err);
+      }
+    }
+
+    // OBS Browser Source: enable "Control audio via OBS" OR grant mic in source settings.
+    // The overlay will auto-start if the browser already has mic permission.
+    navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+      .then(stream => {
+        stream.getTracks().forEach(t => t.stop()); // just checking permission
+        startAudio();
+      })
+      .catch(() => {
+        // Permission not yet granted — wait for click
+        prompt.addEventListener('click', startAudio, { once: true });
+      });
+  </script>
+</body>
+</html>
